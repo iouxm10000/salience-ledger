@@ -24,7 +24,7 @@ else:  # pragma: no cover - 平台分支
 
 
 ACTIVE_STATUSES = {"active", "accepted"}
-MAX_CORE_CHARACTERS = 60_000
+MAX_CORE_CHARACTERS = 70_000
 AUTHORITY_WEIGHT = {
     "system_constraint": 6,
     "user_explicit": 5,
@@ -37,6 +37,12 @@ AUTHORITY_WEIGHT = {
 
 class LedgerError(RuntimeError):
     pass
+
+
+class RecoveryVisibilityError(LedgerError):
+    def __init__(self, view: dict[str, Any]):
+        super().__init__(view["reason"])
+        self.view = view
 
 
 _LOCKS_GUARD = threading.Lock()
@@ -697,7 +703,23 @@ class Ledger:
 
             now = snap.captured_at
             effective_records = [item for item in records.values() if self._is_effective(item, now)]
-            core_text = self._render_core(effective_records)
+            core_text, rendered_ids = self._render_core_with_ids(effective_records)
+            # 硬保证（codex Q4）：expected 从原始有效输入独立求，rendered_ids
+            # 由真实发出的记录片段收集。不得从正文抓 ``id=``，也不得共享候选
+            # 构造函数自证通过；否则「append+build+doctor 全绿却漏必读」会复发。
+            expected = self._recovery_expected_ids(records.values(), now)
+            missing = expected - rendered_ids
+            if missing:
+                raise LedgerError(
+                    "recovery visibility violation: records marked core/must_read "
+                    "were not rendered into CORE_MEMORY.md: " + ", ".join(sorted(missing))
+                )
+            unexpected = rendered_ids - expected
+            if unexpected:
+                raise LedgerError(
+                    "recovery visibility violation: unexpected records were rendered "
+                    "into CORE_MEMORY.md: " + ", ".join(sorted(unexpected))
+                )
             (target / "CORE_MEMORY.md").write_text(core_text, encoding="utf-8", newline="\n")
             self._write_sqlite(target / "memory.sqlite", effective_records)
             manifest = {
@@ -709,6 +731,15 @@ class Ledger:
                 "files": {
                     "CORE_MEMORY.md": _sha256_file(target / "CORE_MEMORY.md"),
                     "memory.sqlite": _sha256_file(target / "memory.sqlite"),
+                },
+                # 发布态的「实际恢复视图」精确身份。memory.sqlite 保存的是全部
+                # effective records（含不进 core 的 working），不可冒充此集合。
+                # 该字段随 manifest 一起被 CURRENT.json 的 manifest_sha256 保护。
+                "recovery": {
+                    "schema_version": "recovery_visible_ids.v1",
+                    "visible_record_ids": sorted(rendered_ids),
+                    "core_sha256": _sha256_file(target / "CORE_MEMORY.md"),
+                    "core_characters": len(core_text),
                 },
             }
             self._write_json_atomic(target / "manifest.json", manifest)
@@ -737,25 +768,222 @@ class Ledger:
                 raise LedgerError(f"generation file hash mismatch: {name}")
         return pointer
 
-    def recovery_context(self, query: str = "", *, limit: int = 12) -> str:
+    def published_visibility_state(self, at=None) -> dict[str, Any]:
+        """**一次捕获**并返回同一份已验证的发布视图（codex B2）。
+
+        消费者（recovery_context / receipt / 项目入口 / hook）必须消费这份视图里的
+        generation 与正文，不能各取旧 pointer、检查再取新 pointer——否则会
+        「验证 P1、读取 P0」或「主体 P0、末读事实 P1」的混代。
+
+        视图内绑定：generation_id/path、manifest 与 source SHA、CORE_MEMORY.md 的
+        正文与原字节 SHA、manifest 的实际恢复可见集合、所用时间、以及读取前后的
+        events SHA。若读取期间事件链变化，标 DRIFT 让调用方拒绝。
+        """
+        at = at if at is not None else parse_timestamp(utc_now())
         pointer = self.verify_current()
-        target = self.root / pointer["generation_path"]
-        core = (target / "CORE_MEMORY.md").read_text(encoding="utf-8")
-        if not query.strip():
-            return core
-        results = self.search(query, limit=limit)
-        if not results:
-            return core
-        lines = [core.rstrip(), "", "# Relevant working/archive memory", ""]
-        for item in results:
-            lines.append(f"- [{item['id']}] {item['title']}: {item['text']}")
-        return "\n".join(lines) + "\n"
+        gen = self.root / pointer["generation_path"]
+        manifest = self._read_json(gen / "manifest.json")
+        core_bytes = (gen / "CORE_MEMORY.md").read_bytes()
+        core_sha = hashlib.sha256(core_bytes).hexdigest()
+        events_before = _sha256_file(self.events_path)
+        records = self.records().values()
+        events_after = _sha256_file(self.events_path)
+
+        base = {
+            "generation_id": pointer["generation_id"],
+            "generation_path": pointer["generation_path"],
+            "manifest_sha256": pointer["manifest_sha256"],
+            "source_sha256": manifest.get("source_sha256", ""),
+            "core_sha256": core_sha,
+            "core_text": core_bytes.decode("utf-8"),
+            "manifest": manifest,
+            "expected_ids": [],
+            "published_ids": [],
+            "visible_ids": [],
+            "stale_ids": [],
+            "missing_ids": [],
+        }
+        if events_before != events_after or events_after != base["source_sha256"]:
+            base.update({
+                "state": "DRIFT",
+                "reason": "events chain changed while capturing published view; rebuild",
+            })
+            return base
+
+        recovery = manifest.get("recovery")
+        if not (
+            isinstance(recovery, dict)
+            and recovery.get("schema_version") == "recovery_visible_ids.v1"
+            and isinstance(recovery.get("visible_record_ids"), list)
+        ):
+            base.update({
+                "state": "METADATA_MISSING",
+                "reason": "published generation lacks recovery visibility metadata; rebuild",
+            })
+            return base
+        published = set(recovery["visible_record_ids"])
+        expected = self._recovery_expected_ids(records, at)
+        stale = sorted(published - expected)
+        missing = sorted(expected - published)
+        consistent = not (stale or missing)
+        base.update({
+            "state": "CONSISTENT" if consistent else "STALE",
+            "expected_ids": sorted(expected),
+            "published_ids": sorted(published),
+            "visible_ids": sorted(published),
+            "stale_ids": stale,
+            "missing_ids": missing,
+            "reason": (
+                "published recovery view matches current visibility"
+                if consistent else
+                "published snapshot no longer satisfies current recovery contract: "
+                f"stale={stale} missing={missing}; rebuild required"
+            ),
+        })
+        return base
+
+    def assert_published_visibility(self, at=None) -> dict[str, Any]:
+        """恢复路径的 fail-closed 入口：返回同一份已验证视图，不另读新代。"""
+        view = self.published_visibility_state(at=at)
+        if view["state"] != "CONSISTENT":
+            raise RecoveryVisibilityError(view)
+        return view
+
+    def recovery_receipt(self, record_id: str, at=None) -> dict[str, Any]:
+        """写入收据：区分「已保存 / 已发布到哪一代 / 是否在恢复视图中」。
+
+        append 成功不等于 build 成功，更不等于最新已发布代包含该记录。
+        2026-11-07 诊断：此前 cli add 只打印 episode id，调用方无法知道
+        记录究竟会不会出现在下次恢复的 context 里，于是把「写进去了」
+        误当成「换模型能读到」。
+
+        2026-11-08 / codex Q4-R5：
+        - 资格判断与 build 共用 status / 时间有效性 / core|must_read 条件；
+          ``_is_effective`` 只管时间，不能漏 status 与 salience。
+        - 发布态身份读同一代 manifest 的「实际恢复视图」精确 ID 清单，
+          不得用 ``memory.sqlite`` 的全量 effective records 冒充，也不得
+          回退 ``f"id={id}" in core`` 子串匹配（会被 foo-long 误判）。
+        - 旧代缺可见元数据时标「元数据不足」并提示重建，不猜测。
+        - ``build_required`` 区分「需刷新代次」「本来不在视图」「尚未生效」，
+          不暗示所有不可见都能靠 build 出现。
+        """
+        rec = self.records().get(record_id)
+        if rec is None:
+            return {"record_id": record_id, "saved": False, "error": "record not found"}
+
+        now = at if at is not None else parse_timestamp(utc_now())
+        status_ok = rec.status in ACTIVE_STATUSES
+        time_ok = self._is_effective(rec, now)
+        marked = rec.salience == "core" or rec.must_read
+        will_render = status_ok and time_ok and marked
+
+        if not status_ok:
+            visibility_reason = "inactive_or_archived"
+        elif rec.valid_from and parse_timestamp(rec.valid_from) > now:
+            visibility_reason = "not_yet_effective"
+        elif rec.valid_to and parse_timestamp(rec.valid_to) < now:
+            visibility_reason = "expired"
+        elif not marked:
+            visibility_reason = "not_marked_core_or_must_read"
+        else:
+            visibility_reason = "in_recovery_view"
+
+        # B2：只消费**同一份已验证发布视图**，不另取 pointer / 另读 manifest。
+        published_generation: str | None = None
+        published_contains: bool | None = None
+        metadata_state = "unavailable_stale_generation"
+        generation_state = "current"
+        stale_reason = ""
+        published_visibility = "UNAVAILABLE"
+        visibility_reason_detail = ""
+        try:
+            view = self.published_visibility_state(at=now)
+            published_generation = view.get("generation_id")
+            published_visibility = view["state"]
+            visibility_reason_detail = view["reason"]
+            if view["state"] == "METADATA_MISSING":
+                metadata_state = "missing_metadata"
+            elif view["state"] == "DRIFT":
+                generation_state = "stale_or_missing"
+                stale_reason = view["reason"]
+            else:
+                metadata_state = "ok"
+                published_contains = record_id in set(view["visible_ids"])
+        except LedgerError as exc:
+            generation_state = "stale_or_missing"
+            stale_reason = str(exc)
+            published_visibility = "UNAVAILABLE"
+            visibility_reason_detail = str(exc)
+
+        if generation_state != "current":
+            build_required = True
+            build_reason = "published generation is stale or missing; rebuild the snapshot"
+            if not will_render:
+                build_reason += " (this record is still not eligible: %s)" % visibility_reason
+        elif metadata_state != "ok":
+            build_required = True
+            build_reason = "published generation lacks recovery visibility metadata; rebuild"
+        elif published_visibility != "CONSISTENT":
+            # 到期（published-expected）与未来激活（expected-published）两个方向
+            # 都要求重发布；不是「存储坏了」，而是此刻快照不满足恢复契约。
+            build_required = True
+            build_reason = visibility_reason_detail
+        elif will_render and published_contains is False:
+            build_required = True
+            build_reason = "record is eligible but absent from the published recovery view"
+        elif will_render:
+            build_required = False
+            build_reason = "record is present in the current published recovery view"
+        else:
+            build_required = False
+            build_reason = (
+                "record is not eligible for the recovery view (%s); "
+                "rebuild will not promote it" % visibility_reason
+            )
+
+        return {
+            "record_id": record_id,
+            "saved": True,
+            "status": rec.status,
+            "salience": rec.salience,
+            "role": rec.role,
+            "must_read": rec.must_read,
+            "will_render_in_recovery": will_render,
+            "visibility_reason": visibility_reason,
+            "published_generation": published_generation,
+            "published_generation_contains_record": published_contains,
+            "visibility_metadata_state": metadata_state,
+            "published_visibility_state": published_visibility,
+            "published_visibility_reason": visibility_reason_detail,
+            "generation_state": generation_state,
+            "generation_state_reason": stale_reason,
+            "build_required": build_required,
+            "build_required_reason": build_reason,
+        }
+
+    def recovery_context(self, query: str = "", *, limit: int = 12, at=None) -> str:
+        # B2：验证与读取绑定同一份视图。不得先存 P0 pointer、验证 P1、再按 P0 读正文。
+        view = self.assert_published_visibility(at=at)
+        core = view["core_text"]
+        if query.strip():
+            results = self._search_generation(view["generation_path"], query, limit=limit)
+            if results:
+                lines = [core.rstrip(), "", "# Relevant working/archive memory", ""]
+                for item in results:
+                    lines.append(f"- [{item['id']}] {item['title']}: {item['text']}")
+                return "\n".join(lines) + "\n"
+        return core
 
     def search(self, query: str, *, limit: int = 12) -> list[dict[str, Any]]:
         pointer = self.verify_current()
-        db_path = self.root / pointer["generation_path"] / "memory.sqlite"
+        return self._search_generation(pointer["generation_path"], query, limit=limit)
+
+    def _search_generation(
+        self, generation_path: str, query: str, *, limit: int
+    ) -> list[dict[str, Any]]:
+        db_path = self.root / generation_path / "memory.sqlite"
         terms = [term.lower() for term in re.findall(r"[\w-]+", query, flags=re.UNICODE)]
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)
         try:
             conn.row_factory = sqlite3.Row
             rows = conn.execute("SELECT * FROM memories WHERE status IN ('active','accepted')").fetchall()
@@ -775,6 +1003,19 @@ class Ledger:
         return [dict(row) for _, row in scored[:limit]]
 
     def _render_core(self, records: Iterable[MemoryRecord]) -> str:
+        """外部 API 保持返回 str；结构化身份由内部 helper 提供。"""
+        return self._render_core_with_ids(records)[0]
+
+    def _render_core_with_ids(
+        self, records: Iterable[MemoryRecord]
+    ) -> tuple[str, set[str]]:
+        """渲染恢复正文，并返回**实际输出**的记录 id 集合。
+
+        2026-11-08 / codex Q4：build 的可见性强校验不得从正文用正则抓 ``id=``
+        —— 审核正文经常引用别的记录 id，会让未渲染记录误过（反例：anchor 正文
+        含 ``See id=required for details``）。``rendered_ids`` 只在真正写出一条
+        完整记录片段时收集，供 build 做结构化差集，而不是从已渲染文本反推。
+        """
         active = [
             record
             for record in records
@@ -789,6 +1030,7 @@ class Ledger:
                 item.id,
             )
         )
+        rendered_ids: set[str] = set()
         lines = [
             "# Salience Ledger Core Memory",
             "",
@@ -802,17 +1044,55 @@ class Ledger:
                 continue
             lines.extend([f"## {role.upper()}", ""])
             for item in group:
-                metadata = f"authority={item.authority}; status={item.status}; id={item.id}"
-                lines.append(f"- **{item.title}** ({metadata})")
-                lines.append(f"  {item.text}")
-                if item.rationale:
-                    lines.append(f"  Rationale: {item.rationale}")
-                if item.rejection_reason:
-                    lines.append(f"  Rejection reason: {item.rejection_reason}")
-                if item.blocks_completion:
-                    lines.append("  Completion gate: BLOCKED until this record is resolved.")
+                lines.extend(self._render_record_lines(item))
+                rendered_ids.add(item.id)
             lines.append("")
-        return "\n".join(lines).rstrip() + "\n"
+
+        # 显式 must_read 的记录必须真实出现在恢复输出里。
+        # 旧实现把 must_read 纳入 active 候选，却只遍历 CORE_ORDER 输出，
+        # 导致 salience=working + role=note/evidence/source + must_read=True
+        # 可以 append/build/audit 全绿却静默漏出 context（2026-11-07 P1）。
+        extra = [
+            item
+            for item in active
+            if item.must_read and item.role not in CORE_ORDER
+        ]
+        if extra:
+            lines.extend(["## MUST_READ", ""])
+            for item in extra:
+                lines.extend(self._render_record_lines(item))
+                rendered_ids.add(item.id)
+            lines.append("")
+
+        return "\n".join(lines).rstrip() + "\n", rendered_ids
+
+    @staticmethod
+    def _render_record_lines(item: MemoryRecord) -> list[str]:
+        metadata = f"authority={item.authority}; status={item.status}; id={item.id}"
+        lines = [f"- **{item.title}** ({metadata})", f"  {item.text}"]
+        if item.rationale:
+            lines.append(f"  Rationale: {item.rationale}")
+        if item.rejection_reason:
+            lines.append(f"  Rejection reason: {item.rejection_reason}")
+        if item.blocks_completion:
+            lines.append("  Completion gate: BLOCKED until this record is resolved.")
+        return lines
+
+    @staticmethod
+    def _recovery_expected_ids(records: Iterable[MemoryRecord], at) -> set[str]:
+        """独立求「应可见」集合，不与渲染共用候选构造函数。
+
+        codex Q4：只共享候选函数来构造 expected 与 present 会自证通过。
+        这里从**原始有效输入**按 status / 时间有效性 / core|must_read 独立过滤；
+        rendered_ids 则来自渲染时实际发出的记录片段。两者差集才能 fail-closed。
+        """
+        return {
+            item.id
+            for item in records
+            if item.status in ACTIVE_STATUSES
+            and Ledger._is_effective(item, at)
+            and (item.salience == "core" or item.must_read)
+        }
 
     @staticmethod
     def _write_sqlite(path: Path, records: Iterable[MemoryRecord]) -> None:

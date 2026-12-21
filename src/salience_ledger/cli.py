@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 from .models import AUTHORITIES, MEMORY_TYPES, ROLES, SALIENCE, STATUSES, MemoryRecord
-from .store import Ledger, LedgerError
+from .store import Ledger, LedgerError, RecoveryVisibilityError
 from .adapters.evos_v2 import import_jsonl
 from .migration.evos_v2 import EvosV2Migrator
 from .task_runs import ACTORS, EVENT_ACTORS, TaskRun
@@ -169,9 +169,43 @@ def main(argv: list[str] | None = None) -> int:
                 tags=tuple(args.tag),
                 source_episode_ids=tuple(args.source_episode),
             )
-            print(store.append(record))
+            episode = store.append(record)
+            print(episode)
+            receipt = store.recovery_receipt(record.id)
+            print("[recovery-receipt] " + json.dumps(receipt, ensure_ascii=False), file=sys.stderr)
+            if not receipt["will_render_in_recovery"]:
+                print(
+                    "[recovery-receipt] WARNING: this record will NOT appear in "
+                    "recovery context (reason=%s). `build` will not promote it; "
+                    "mark salience=core or must_read=True with status active/accepted "
+                    "and a currently-valid time window if it must be read on recovery."
+                    % receipt["visibility_reason"],
+                    file=sys.stderr,
+                )
+            if receipt["build_required"]:
+                print(
+                    "[recovery-receipt] WARNING: %s. Run `build` before claiming "
+                    "recovery is complete." % receipt["build_required_reason"],
+                    file=sys.stderr,
+                )
+            if receipt["visibility_metadata_state"] != "ok":
+                print(
+                    "[recovery-receipt] WARNING: published generation visibility "
+                    "metadata state=%s; this record's presence in the published "
+                    "recovery view is NOT verified." % receipt["visibility_metadata_state"],
+                    file=sys.stderr,
+                )
         elif args.command == "build":
-            print(json.dumps(store.build(), indent=2, ensure_ascii=False))
+            result = store.build()
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            recovery = result["recovery"]
+            print(
+                "[recovery-receipt] published generation=%s core_chars=%d "
+                "recovery_visible_records=%d published_visibility=CONSISTENT"
+                % (result["generation_id"], recovery["core_characters"],
+                   len(recovery["visible_record_ids"])),
+                file=sys.stderr,
+            )
         elif args.command == "clarifications":
             print(json.dumps(store.clarification_packets(), indent=2, ensure_ascii=False))
         elif args.command == "resolve":
@@ -189,7 +223,25 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "search":
             print(json.dumps(store.search(args.query, limit=args.limit), indent=2, ensure_ascii=False))
         elif args.command == "context":
-            print(store.recovery_context(args.query, limit=args.limit), end="")
+            try:
+                context = store.recovery_context(args.query, limit=args.limit)
+            except RecoveryVisibilityError as exc:
+                vis = exc.view
+                print(json.dumps({
+                    "state": "NOT_RECOVERED",
+                    "generation_id": vis["generation_id"],
+                    "reason": vis["reason"],
+                    "stale_ids": vis["stale_ids"],
+                    "missing_ids": vis["missing_ids"],
+                }, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 2
+            except LedgerError as exc:
+                print(json.dumps({
+                    "state": "NOT_RECOVERED",
+                    "reason": str(exc),
+                }, ensure_ascii=False, indent=2), file=sys.stderr)
+                return 2
+            print(context, end="")
         elif args.command == "import-evos-v2":
             print(json.dumps(import_jsonl(store, args.path), indent=2, ensure_ascii=False))
         elif args.command == "migrate-evos-v2":
